@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicI32;
 use std::time::{Duration, Instant};
 
 use fantoccini::wd::{Capabilities, WebDriverCompatibleCommand};
@@ -139,11 +140,192 @@ pub fn base_url() -> &'static str {
     })
 }
 
+// ---------- owned child cleanup ----------
+//
+// The e2e driver lives in a OnceLock static, which is not dropped when the
+// process exits, and std::process::Child's Drop does not kill the child. A
+// chromedriver we started would otherwise be orphaned (see P4.3). Cleanup is
+// therefore registered on Drop, atexit, SIGINT, and SIGTERM. An external
+// WEBDRIVER_URL is never recorded and is never killed.
+
+const UNOWNED: i32 = 0;
+static OWNED_PID: AtomicI32 = AtomicI32::new(UNOWNED);
+static OWNED_PGID: AtomicI32 = AtomicI32::new(UNOWNED);
+static HOOKS_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+mod unix_hooks {
+    use super::{HOOKS_INSTALLED, OWNED_PGID, OWNED_PID, UNOWNED};
+    use std::sync::atomic::Ordering;
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+    const SIG_DFL: usize = 0;
+
+    unsafe extern "C" {
+        fn atexit(cb: extern "C" fn()) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn signal(sig: i32, handler: usize) -> usize;
+        fn raise(sig: i32) -> i32;
+    }
+
+    pub fn record(pid: u32, pgid: i32) {
+        OWNED_PID.store(pid as i32, Ordering::Release);
+        OWNED_PGID.store(pgid, Ordering::Release);
+        install_hooks();
+    }
+
+    /// Clear the hook slot if it still points at this pid, so a later atexit
+    /// does not kill a recycled pid. Returns whether the slot was ours.
+    pub fn clear_if_current(pid: u32) -> bool {
+        let pid = pid as i32;
+        match OWNED_PID.compare_exchange(pid, UNOWNED, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                OWNED_PGID.store(UNOWNED, Ordering::Release);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn kill_and_wait(pid: u32, pgid: i32) {
+        let pid = pid as i32;
+        // SAFETY: pid/pgid name a process (group) we spawned; SIGKILL+waitpid
+        // are used only on that child, never as a process-wide pkill.
+        unsafe {
+            if pgid > 0 {
+                kill(-pgid, SIGKILL);
+            } else {
+                kill(pid, SIGKILL);
+            }
+            waitpid(pid, std::ptr::null_mut(), 0);
+        }
+    }
+
+    extern "C" fn cleanup_owned() {
+        let pid = OWNED_PID.swap(UNOWNED, Ordering::AcqRel);
+        if pid <= 0 {
+            return;
+        }
+        let pgid = OWNED_PGID.swap(UNOWNED, Ordering::AcqRel);
+        // SAFETY: same as kill_and_wait; only the recorded child is targeted.
+        unsafe {
+            if pgid > 0 {
+                kill(-pgid, SIGKILL);
+            } else {
+                kill(pid, SIGKILL);
+            }
+            waitpid(pid, std::ptr::null_mut(), 0);
+        }
+    }
+
+    extern "C" fn on_terminating_signal(sig: i32) {
+        cleanup_owned();
+        // SAFETY: restoring the default disposition and re-raising the same
+        // signal is async-signal-safe and lets the process exit normally.
+        unsafe {
+            signal(sig, SIG_DFL);
+            raise(sig);
+        }
+    }
+
+    fn install_hooks() {
+        if HOOKS_INSTALLED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: hooks are installed once; callbacks only use atomics and
+        // async-signal-safe libc functions.
+        unsafe {
+            atexit(cleanup_owned);
+            signal(SIGINT, on_terminating_signal as *const () as usize);
+            signal(SIGTERM, on_terminating_signal as *const () as usize);
+        }
+    }
+
+    pub fn pid_is_alive(pid: u32) -> bool {
+        // SAFETY: kill(pid, 0) is an existence probe and does not deliver a signal.
+        unsafe { kill(pid as i32, 0) == 0 }
+    }
+}
+
+/// A process this crate started. Killed and reaped on Drop, normal process
+/// exit, SIGINT, and SIGTERM. Not used for an external `WEBDRIVER_URL`.
+pub struct OwnedChild {
+    child: Option<Child>,
+    pgid: i32,
+}
+
+impl OwnedChild {
+    /// Spawn `command` (on Unix, in its own process group) and register it
+    /// for process-exit cleanup.
+    pub fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command.spawn()?;
+        let pid = child.id();
+        let pgid = {
+            #[cfg(unix)]
+            {
+                pid as i32
+            }
+            #[cfg(not(unix))]
+            {
+                0
+            }
+        };
+        #[cfg(unix)]
+        unix_hooks::record(pid, pgid);
+        Ok(Self {
+            child: Some(child),
+            pgid,
+        })
+    }
+
+    pub fn id(&self) -> u32 {
+        self.child
+            .as_ref()
+            .map(Child::id)
+            .expect("OwnedChild already closed")
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let pid = child.id();
+        let pgid = self.pgid;
+        #[cfg(unix)]
+        {
+            if unix_hooks::clear_if_current(pid) {
+                unix_hooks::kill_and_wait(pid, pgid);
+                // The Child was already reaped via waitpid; avoid a second wait.
+                std::mem::forget(child);
+                return;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Whether `pid` still exists (including as a zombie). Uses `kill(pid, 0)`.
+#[cfg(unix)]
+pub fn pid_is_alive(pid: u32) -> bool {
+    unix_hooks::pid_is_alive(pid)
+}
+
 // ---------- chromedriver ----------
 
 struct Driver {
     url: String,
-    _child: Option<Child>,
+    _child: Option<OwnedChild>,
 }
 
 fn free_port() -> u16 {
@@ -162,14 +344,14 @@ fn driver() -> &'static Driver {
         }
         let bin = std::env::var("CHROMEDRIVER").unwrap_or_else(|_| "chromedriver".into());
         let port = free_port();
-        let child = Command::new(&bin)
+        let mut command = Command::new(&bin);
+        command
             .arg(format!("--port={port}"))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap_or_else(|e| {
-                panic!("无法启动 {bin}: {e}（可用 CHROMEDRIVER 或 WEBDRIVER_URL 指定）")
-            });
+            .stderr(Stdio::null());
+        let child = OwnedChild::spawn(&mut command).unwrap_or_else(|e| {
+            panic!("无法启动 {bin}: {e}（可用 CHROMEDRIVER 或 WEBDRIVER_URL 指定）")
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(Instant::now() < deadline, "chromedriver 10 秒内没有启动");
