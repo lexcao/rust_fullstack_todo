@@ -115,6 +115,7 @@ mod tests {
         assert_eq!(counts.get(Some(TodoStatus::Todo)), 2);
         assert_eq!(counts.get(Some(TodoStatus::Done)), 1);
         assert_eq!(counts.get(Some(TodoStatus::Archived)), 0);
+        assert_eq!(counts.get(Some(TodoStatus::Deleted)), 1);
         assert_eq!(counts.get(None), 4);
     }
 }
